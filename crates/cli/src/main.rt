@@ -204,6 +204,19 @@ fn is_pbr_format(fmt: MeshFormat) -> bool {
     fmt == MeshFormat::Glb || fmt == MeshFormat::Gltf || fmt == MeshFormat::Blend
 }
 
+// The built-in wireframe is a geometry diagnostic. Mirror Blender's
+// material override without changing custom shaders or other importers.
+fn apply_wireframe_override(mesh: &mut Mesh, fmt: MeshFormat, shader: &str) {
+    if fmt == MeshFormat::Blend && shader == "wireframe" {
+        let mut i: usize = 0;
+        while i < mesh.materials.len() {
+            mesh.materials[i].alpha_mode = mesh_io::AlphaMode::Opaque;
+            mesh.materials[i].normal_tex = None;
+            i += 1;
+        }
+    }
+}
+
 fn parent_dir(path: &str) -> Option<&str> {
     let pb = path.as_bytes();
     let mut i = pb.len();
@@ -849,7 +862,7 @@ pub(crate) fn execute_render_job(
             aspect,
         )?
     };
-    let mesh = apply_only_object(raw_mesh, opts.input.as_str(), &opts.only_object)?;
+    let mut mesh = apply_only_object(raw_mesh, opts.input.as_str(), &opts.only_object)?;
     let need_diagnostics =
         opts.stats_only || opts.stats_json_path.is_some() || !opts.fail_on.is_empty();
     let diag_opt = if need_diagnostics {
@@ -885,6 +898,7 @@ pub(crate) fn execute_render_job(
                 }
             }
         };
+        apply_wireframe_override(&mut mesh, fmt, shader_name);
         let program = load_shader_program(
             shader_name,
             opts.light_dir,
@@ -1041,7 +1055,7 @@ pub(crate) fn execute_diff_job(
             ));
         }
     }
-    let (mesh_a, fmt_a, _) = {
+    let (mut mesh_a, fmt_a, _) = {
         let bytes_a = match std::fs::read(opts.mesh_a.as_str()) {
             Ok(b) => b,
             Err(e) => {
@@ -1056,7 +1070,7 @@ pub(crate) fn execute_diff_job(
             1.0,
         )?
     };
-    let (mesh_b, fmt_b, _) = {
+    let (mut mesh_b, fmt_b, _) = {
         let bytes_b = match std::fs::read(opts.mesh_b.as_str()) {
             Ok(b) => b,
             Err(e) => {
@@ -1099,6 +1113,8 @@ pub(crate) fn execute_diff_job(
             }
         }
     };
+    apply_wireframe_override(&mut mesh_a, fmt_a, shader_name);
+    apply_wireframe_override(&mut mesh_b, fmt_b, shader_name);
     let program = load_shader_program(
         shader_name,
         opts.light_dir,

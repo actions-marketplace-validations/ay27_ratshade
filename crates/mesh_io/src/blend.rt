@@ -34,6 +34,9 @@ const RESTRICT_RENDER: i64 = 4;
 const COLL_HIDE_RENDER: i64 = 8;
 const MA_BM_CLIP: u8 = 3;
 const MA_BM_HASHED: u8 = 4;
+const MA_BM_BLEND: u8 = 5;
+const MA_RAMP_MULT: i64 = 2;
+const NODE_MATH_POWER: i64 = 10;
 const LINK_MUTED: i64 = 128;
 
 const PI_F64: f64 = 3.14159265358979323846;
@@ -1083,6 +1086,9 @@ struct TexBind {
     img_id: usize,
     /// `0=R, 1=G, 2=B, 3=A, 4=RGB`
     channel: u8,
+    // Only color consumers need conversion. ORM, normals and alpha stay raw.
+    linear: bool,
+    mask_fac: f32,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -1128,6 +1134,7 @@ enum ColorOp {
 struct TraceResult {
     bind: Option<TexBind>,
     const_color: Option<Vec4>,
+    tint: Vec3,
     uv_transform: Option<UvTransform>,
     ops: [ColorOp; 4],
     op_len: usize,
@@ -1138,6 +1145,7 @@ impl TraceResult {
         TraceResult {
             bind: None,
             const_color: None,
+            tint: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
             uv_transform: None,
             ops: [ColorOp::None, ColorOp::None, ColorOp::None, ColorOp::None],
             op_len: 0,
@@ -1153,6 +1161,12 @@ fn push_color_op(ops: &mut [ColorOp; 4], op_len: &mut usize, op: ColorOp) {
 }
 
 #[derive(Clone, Copy, Drop)]
+enum RoughnessOp {
+    Power { exponent: f32 },
+    Linear { low: f32, high: f32 },
+}
+
+#[derive(Clone, Copy, Drop)]
 struct BlendMatDesc {
     base_color_factor: Vec4,
     metallic_factor: f32,
@@ -1162,8 +1176,10 @@ struct BlendMatDesc {
     alpha_mode: AlphaMode,
     alpha_cutoff: f32,
     base_color_bind: Option<TexBind>,
+    alpha_bind: Option<TexBind>,
     metallic_bind: Option<TexBind>,
     roughness_bind: Option<TexBind>,
+    roughness_op: Option<RoughnessOp>,
     occlusion_bind: Option<TexBind>,
     normal_bind: Option<TexBind>,
     emissive_bind: Option<TexBind>,
@@ -1183,8 +1199,10 @@ impl BlendMatDesc {
             alpha_mode: AlphaMode::Opaque,
             alpha_cutoff: 0.5,
             base_color_bind: None,
+            alpha_bind: None,
             metallic_bind: None,
             roughness_bind: None,
+            roughness_op: None,
             occlusion_bind: None,
             normal_bind: None,
             emissive_bind: None,
@@ -1199,6 +1217,7 @@ impl BlendMatDesc {
 struct BNodeInfo<'a> {
     ptr: u64,
     idname: &'a [u8],
+    custom1: i64,
     img_ptr: u64,
     storage_ptr: u64,
     inputs_first: u64,
@@ -1361,6 +1380,7 @@ fn parse_nodetree_graph<'a>(
         nodes.push(BNodeInfo {
             ptr: np,
             idname,
+            custom1: bf.field_i64(nbytes, 0, ns, b"custom1").unwrap_or(0),
             img_ptr,
             storage_ptr,
             inputs_first,
@@ -1611,6 +1631,38 @@ fn trace_uv_transform<'a>(
     None
 }
 
+fn image_is_linear(bf: &BlendFile<'_>, ptr: u64) -> bool {
+    if let Some(idx) = bf.find_id_block_idx(ptr, CODE_IM) {
+        if let Some(blk) = bf.block_at(idx) {
+            let name = bf.field_cstr(bf.block_bytes(blk), 0, blk.sdna_nr, b"colorspace_settings");
+            return slice_eq(name, b"Non-Color") || slice_eq(name, b"Linear") || slice_eq(name, b"Raw");
+        }
+    }
+    false
+}
+
+fn tint_channel(value: f32, color: f32, fac: f32) -> f32 {
+    let weight = f64_clamp01(FloatCast::cast(fac));
+    let scale = f64_add(1.0, f64_mul(weight, f64_sub(FloatCast::cast(color), 1.0)));
+    f64_to_finite_f32(f64_mul(FloatCast::cast(value), scale)).unwrap_or(0.0)
+}
+
+fn emission_tint(tint: Vec3, strength: f32) -> Vec3 {
+    Vec3 {
+        x: tint_channel(tint.x, strength, 1.0),
+        y: tint_channel(tint.y, strength, 1.0),
+        z: tint_channel(tint.z, strength, 1.0),
+    }
+}
+
+fn multiply_tint(tint: Vec3, color: Vec4, fac: f32) -> Vec3 {
+    Vec3 {
+        x: tint_channel(tint.x, color.x, fac),
+        y: tint_channel(tint.y, color.y, fac),
+        z: tint_channel(tint.z, color.z, fac),
+    }
+}
+
 fn trace_tex_input_full<'a>(
     bf: &BlendFile<'a>,
     nodes: &[BNodeInfo<'a>],
@@ -1637,8 +1689,14 @@ fn trace_tex_input_full<'a>(
             let id = register_image_ptr(img_ptrs, node.img_ptr);
             let ch: u8 = if slice_eq(from_sock_id, b"Alpha") { 3 } else { 4 };
             return TraceResult {
-                bind: Some(TexBind { img_id: id, channel: ch }),
+                bind: Some(TexBind {
+                    img_id: id,
+                    channel: ch,
+                    linear: image_is_linear(bf, node.img_ptr),
+                    mask_fac: 1.0,
+                }),
                 const_color: None,
+                tint: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
                 uv_transform: uv_tf,
                 ops: [ColorOp::None, ColorOp::None, ColorOp::None, ColorOp::None],
                 op_len: 0,
@@ -1813,7 +1871,9 @@ fn trace_tex_input_full<'a>(
             depth + 1,
         );
         if let Some(b) = res.bind {
-            res.bind = Some(TexBind { img_id: b.img_id, channel: ch });
+            let mut selected = b;
+            selected.channel = ch;
+            res.bind = Some(selected);
         }
         return res;
     }
@@ -1840,7 +1900,9 @@ fn trace_tex_input_full<'a>(
             depth + 1,
         );
         if let Some(b) = res.bind {
-            res.bind = Some(TexBind { img_id: b.img_id, channel: 4 });
+            let mut selected = b;
+            selected.channel = 4;
+            res.bind = Some(selected);
         }
         return res;
     }
@@ -1862,18 +1924,41 @@ fn trace_tex_input_full<'a>(
     if slice_eq(node.idname, b"ShaderNodeMix") || slice_eq(node.idname, b"ShaderNodeMixRGB") {
         let a_lk = find_link_to(links, node.ptr, b"A_Color")
             .or_else(|| find_link_to(links, node.ptr, b"Color1"));
+        let b_lk = find_link_to(links, node.ptr, b"B_Color")
+            .or_else(|| find_link_to(links, node.ptr, b"Color2"));
+        let multiply = slice_eq(node.idname, b"ShaderNodeMixRGB")
+            && node.custom1 == MA_RAMP_MULT && find_link_to(links, node.ptr, b"Fac").is_none();
         if let Some(lk) = a_lk {
-            return trace_tex_input_full(
-                bf,
-                nodes,
-                links,
-                lk.from_node,
-                lk.from_sock_id,
-                outer,
-                img_ptrs,
-                color_bands,
-                depth + 1,
+            let mut res = trace_tex_input_full(
+                bf, nodes, links, lk.from_node, lk.from_sock_id, outer,
+                img_ptrs, color_bands, depth + 1,
             );
+            // A * mix(1, B, Fac) is a linear material factor when B is constant.
+            if multiply && b_lk.is_none() {
+                if let Some(color) = read_socket_rgba(bf, node.blk_idx, node, b"Color2") {
+                    let fac = read_socket_float(bf, node.blk_idx, node, b"Fac").unwrap_or(0.5);
+                    res.tint = multiply_tint(res.tint, color, fac);
+                }
+            }
+            return res;
+        }
+        // Constant A and a separated data channel B (edge masks).
+        if multiply {
+            if let (Some(lk), Some(color)) = (b_lk, read_socket_rgba(bf, node.blk_idx, node, b"Color1")) {
+                let mut res = trace_tex_input_full(
+                    bf, nodes, links, lk.from_node, lk.from_sock_id, outer,
+                    img_ptrs, color_bands, depth + 1,
+                );
+                if let Some(b) = res.bind {
+                    if b.channel < 4 && (b.linear || b.channel == 3) && res.op_len == 0 {
+                        let mut mask = b;
+                        mask.mask_fac = read_socket_float(bf, node.blk_idx, node, b"Fac").unwrap_or(0.5);
+                        res.bind = Some(mask);
+                        res.tint = multiply_tint(res.tint, color, 1.0);
+                        return res;
+                    }
+                }
+            }
         }
     }
     if slice_eq(node.idname, b"ShaderNodeVectorMath") {
@@ -2174,6 +2259,49 @@ fn apply_color_ops_rgba(
     (r, g, b, a)
 }
 
+// Only fold a scalar channel with constant parameters. Other graph shapes
+// continue through the existing texture tracer.
+fn roughness_op(bf: &BlendFile<'_>, links: &[BLinkInfo<'_>], node: BNodeInfo<'_>) -> Option<RoughnessOp> {
+    if slice_eq(node.idname, b"ShaderNodeMath") && node.custom1 == NODE_MATH_POWER
+        && find_link_to(links, node.ptr, b"Value_001").is_none()
+    {
+        let exponent = read_socket_float(bf, node.blk_idx, node, b"Value_001")?;
+        if exponent > 0.0 && exponent.is_finite() {
+            return Some(RoughnessOp::Power { exponent });
+        }
+    }
+    if slice_eq(node.idname, b"ShaderNodeMapRange") {
+        let storage = bf.find_data_block_scoped(node.blk_idx, node.storage_ptr)?;
+        let interpolation = bf.field_u8(bf.block_bytes(storage), 0, storage.sdna_nr, b"interpolation_type")?;
+        let from_min = read_socket_float(bf, node.blk_idx, node, b"From Min")?;
+        let from_max = read_socket_float(bf, node.blk_idx, node, b"From Max")?;
+        if interpolation != 0 || from_min != 0.0 || from_max != 1.0
+            || find_link_to(links, node.ptr, b"From Min").is_some()
+            || find_link_to(links, node.ptr, b"From Max").is_some()
+            || find_link_to(links, node.ptr, b"To Min").is_some()
+            || find_link_to(links, node.ptr, b"To Max").is_some()
+        {
+            return None;
+        }
+        let low = read_socket_float(bf, node.blk_idx, node, b"To Min")?;
+        let high = read_socket_float(bf, node.blk_idx, node, b"To Max")?;
+        return Some(RoughnessOp::Linear { low, high });
+    }
+    None
+}
+
+// Treat hashed coverage as deterministic alpha-over. Fully opaque HASHED
+// materials without a linked socket can stay in the depth pass.
+fn blend_alpha_mode(method: u8, alpha: f32, linked: bool) -> AlphaMode {
+    if method == MA_BM_CLIP {
+        AlphaMode::Mask
+    } else if method == MA_BM_BLEND || (method == MA_BM_HASHED && (linked || alpha < 1.0)) {
+        AlphaMode::Blend
+    } else {
+        AlphaMode::Opaque
+    }
+}
+
 fn parse_material_desc<'a>(
     bf: &BlendFile<'a>,
     ma_idx: usize,
@@ -2196,6 +2324,7 @@ fn parse_material_desc<'a>(
     desc.metallic_factor = bf.field_f32(mb, 0, ms, b"metallic").unwrap_or(0.0);
     desc.roughness_factor = bf.field_f32(mb, 0, ms, b"roughness").unwrap_or(0.5);
     let blend_method = bf.field_u8(mb, 0, ms, b"blend_method").unwrap_or(0);
+    desc.alpha_mode = blend_alpha_mode(blend_method, a, false);
     desc.alpha_cutoff = bf.field_f32(mb, 0, ms, b"alpha_threshold").unwrap_or(0.5);
 
     let use_nodes = bf.field_u8(mb, 0, ms, b"use_nodes").unwrap_or(0);
@@ -2306,7 +2435,7 @@ fn parse_material_desc<'a>(
                 desc.uv_transform = er.uv_transform;
             }
             if desc.emissive_bind.is_some() {
-                desc.emissive_factor = Vec3 { x: strength, y: strength, z: strength };
+                desc.emissive_factor = emission_tint(er.tint, strength);
             }
         }
         return desc;
@@ -2322,9 +2451,8 @@ fn parse_material_desc<'a>(
     if let Some(rgh) = read_socket_float(bf, ma_idx, sn, b"Roughness") {
         desc.roughness_factor = rgh;
     }
-    if let Some(alp) = read_socket_float(bf, ma_idx, sn, b"Alpha") {
-        desc.base_color_factor.w = alp;
-    }
+    // The RGBA picker on Base Color does not supply Principled opacity.
+    desc.base_color_factor.w = read_socket_float(bf, ma_idx, sn, b"Alpha").unwrap_or(1.0);
     let em_col = read_socket_rgba(bf, ma_idx, sn, b"Emission Color")
         .or_else(|| read_socket_rgba(bf, ma_idx, sn, b"Emission"))
         .unwrap_or(Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 });
@@ -2342,7 +2470,10 @@ fn parse_material_desc<'a>(
                 if let Some(b_lk) = find_link_to(links.as_slice(), mix_nd.ptr, b"B_Color")
                     .or_else(|| find_link_to(links.as_slice(), mix_nd.ptr, b"Color2"))
                 {
-                    if desc.occlusion_bind.is_none() {
+                    // A constant times a mask is already resolved in the color path.
+                    let has_a = find_link_to(links.as_slice(), mix_nd.ptr, b"A_Color")
+                        .or_else(|| find_link_to(links.as_slice(), mix_nd.ptr, b"Color1")).is_some();
+                    if has_a && desc.occlusion_bind.is_none() {
                         desc.occlusion_bind = trace_tex_input(
                             bf,
                             nodes.as_slice(),
@@ -2375,9 +2506,9 @@ fn parse_material_desc<'a>(
             desc.base_color_bind = bc_res.bind;
             desc.base_color_ops = bc_res.ops;
             desc.base_color_op_len = bc_res.op_len;
-            desc.base_color_factor.x = 1.0;
-            desc.base_color_factor.y = 1.0;
-            desc.base_color_factor.z = 1.0;
+            desc.base_color_factor.x = bc_res.tint.x;
+            desc.base_color_factor.y = bc_res.tint.y;
+            desc.base_color_factor.z = bc_res.tint.z;
         } else if bc_res.op_len > 0 {
             let seed = bc_res.const_color.unwrap_or(desc.base_color_factor);
             let (nr, ng, nb, _na) = apply_color_ops_rgba(
@@ -2412,18 +2543,30 @@ fn parse_material_desc<'a>(
         }
     }
     if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Roughness") {
+        let mut source = lk;
+        if let Some(nd) = find_node(nodes.as_slice(), lk.from_node) {
+            if let Some(op) = roughness_op(bf, links.as_slice(), nd) {
+                if let Some(input) = find_link_to(links.as_slice(), nd.ptr, b"Value") {
+                    source = input;
+                    desc.roughness_op = Some(op);
+                }
+            }
+        }
         desc.roughness_bind = trace_tex_input(
             bf,
             nodes.as_slice(),
             links.as_slice(),
-            lk.from_node,
-            lk.from_sock_id,
+            source.from_node,
+            source.from_sock_id,
             img_ptrs,
             color_bands,
             0,
         );
-        if desc.roughness_bind.is_some() {
+        if let Some(rb) = desc.roughness_bind {
             desc.roughness_factor = 1.0;
+            if rb.channel == 4 {
+                desc.roughness_op = None;
+            }
         }
     }
 
@@ -2491,15 +2634,25 @@ fn parse_material_desc<'a>(
             desc.uv_transform = er.uv_transform;
         }
         if desc.emissive_bind.is_some() {
-            let s = if em_str > 0.0 { em_str } else { 1.0 };
-            desc.emissive_factor = Vec3 { x: s, y: s, z: s };
+            desc.emissive_factor = emission_tint(er.tint, em_str);
         }
     }
 
-    let has_alpha_link = find_link_to(links.as_slice(), sn.ptr, b"Alpha").is_some();
-    if blend_method == MA_BM_CLIP || (blend_method == MA_BM_HASHED && has_alpha_link) {
-        desc.alpha_mode = AlphaMode::Mask;
+    if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Alpha") {
+        let ar = trace_tex_input_full(
+            bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id,
+            None, img_ptrs, color_bands, 0,
+        );
+        if ar.bind.is_some() {
+            // A link replaces the socket default, including a stale zero.
+            desc.alpha_bind = ar.bind;
+            desc.base_color_factor.w = 1.0;
+            if desc.uv_transform.is_none() && desc.base_color_bind.is_none() {
+                desc.uv_transform = ar.uv_transform;
+            }
+        }
     }
+    desc.alpha_mode = blend_alpha_mode(blend_method, desc.base_color_factor.w, desc.alpha_bind.is_some());
 
     desc
 }
@@ -2681,6 +2834,7 @@ fn pack_orm_texture(
     ao_b: Option<TexBind>,
     rough_b: Option<TexBind>,
     metal_b: Option<TexBind>,
+    rough_op: Option<RoughnessOp>,
 ) -> Option<Texture> {
     let ref_img = match rough_b {
         Some(b) if b.img_id < images.len() => images[b.img_id].as_ref(),
@@ -2696,6 +2850,25 @@ fn pack_orm_texture(
     let h = ref_img.height;
     let total = w.checked_mul(h)?.checked_mul(4)?;
     let mut pixels: Vec<u8> = Vec::with_capacity(total);
+    // Evaluate at most 256 powers per texture, never in the fragment loop.
+    let mut rough_lut = [0_u8; 256];
+    let mut k: usize = 0;
+    while k < 256 {
+        let t = f64_div((k as u8) as f64, 255.0);
+        rough_lut[k] = match rough_op {
+            Some(RoughnessOp::Power { exponent }) => {
+                let v = f64_to_finite_f32(t).unwrap_or(0.0);
+                let result = v.powf(exponent);
+                if result.is_finite() { u8_from_f64_01(FloatCast::cast(result)) } else { 0 }
+            }
+            Some(RoughnessOp::Linear { low, high }) => {
+                let lo: f64 = FloatCast::cast(low);
+                u8_from_f64_01(f64_add(lo, f64_mul(t, f64_sub(FloatCast::cast(high), lo))))
+            }
+            None => k as u8,
+        };
+        k += 1;
+    }
     let mut y: usize = 0;
     while y < h {
         let mut x: usize = 0;
@@ -2722,7 +2895,7 @@ fn pack_orm_texture(
                 _ => 255,
             };
             pixels.push(rv);
-            pixels.push(gv);
+            pixels.push(rough_lut[gv as usize]);
             pixels.push(bv);
             pixels.push(255);
             x += 1;
@@ -2805,7 +2978,7 @@ fn reconstruct_rg_normal_texture(img: &Image) -> Option<Texture> {
 
 fn ensure_raw_texture(
     img_id: usize,
-    decoded: &mut [Option<Image>],
+    decoded: &[Option<Image>],
     cached_tex: &mut [Option<usize>],
     textures: &mut Vec<Texture>,
 ) -> Option<usize> {
@@ -2871,9 +3044,32 @@ fn u8_from_f64_01(v: f64) -> u8 {
     if lo > 255 { 255 } else { lo as u8 }
 }
 
-fn bake_color_ops_texture(
+// The rasterizer samples color slots as sRGB. Encode linear data only in
+// the color copy, leaving shared normal/ORM/opacity bytes untouched.
+// round(255 * sRGB(i / 255)), for all 256 linear byte values.
+const LINEAR_TO_SRGB: [u8; 256] = [
+    0, 13, 22, 28, 34, 38, 42, 46, 50, 53, 56, 59, 61, 64, 66, 69,
+    71, 73, 75, 77, 79, 81, 83, 85, 86, 88, 90, 92, 93, 95, 96, 98,
+    99, 101, 102, 104, 105, 106, 108, 109, 110, 112, 113, 114, 115, 117, 118, 119,
+    120, 121, 122, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
+    137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 148, 149, 150, 151,
+    152, 153, 154, 155, 155, 156, 157, 158, 159, 159, 160, 161, 162, 163, 163, 164,
+    165, 166, 167, 167, 168, 169, 170, 170, 171, 172, 173, 173, 174, 175, 175, 176,
+    177, 178, 178, 179, 180, 180, 181, 182, 182, 183, 184, 185, 185, 186, 187, 187,
+    188, 189, 189, 190, 190, 191, 192, 192, 193, 194, 194, 195, 196, 196, 197, 197,
+    198, 199, 199, 200, 200, 201, 202, 202, 203, 203, 204, 205, 205, 206, 206, 207,
+    208, 208, 209, 209, 210, 210, 211, 212, 212, 213, 213, 214, 214, 215, 215, 216,
+    216, 217, 218, 218, 219, 219, 220, 220, 221, 221, 222, 222, 223, 223, 224, 224,
+    225, 226, 226, 227, 227, 228, 228, 229, 229, 230, 230, 231, 231, 232, 232, 233,
+    233, 234, 234, 235, 235, 236, 236, 237, 237, 238, 238, 238, 239, 239, 240, 240,
+    241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246, 246, 247, 247, 248,
+    248, 249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254, 255, 255,
+];
+
+fn bake_color_texture(
     img: &Image,
-    initial_ch: u8,
+    color: Option<TexBind>,
+    opacity: Option<(&Image, u8)>,
     ops: &[ColorOp; 4],
     op_len: usize,
     color_bands: &[ColorBandData],
@@ -2885,17 +3081,58 @@ fn bake_color_ops_texture(
         return None;
     }
     let mut pixels: Vec<u8> = Vec::with_capacity(total);
+    let mut mask_lut = LINEAR_TO_SRGB;
+    if let Some(c) = color {
+        if c.channel < 4 && c.mask_fac != 1.0 {
+            let fac = f64_clamp01(FloatCast::cast(c.mask_fac));
+            let mut k: usize = 0;
+            while k < 256 {
+                let v = f64_div((k as u8) as f64, 255.0);
+                let t = f64_add(1.0, f64_mul(fac, f64_sub(v, 1.0)));
+                mask_lut[k] = LINEAR_TO_SRGB[u8_from_f64_01(t) as usize];
+                k += 1;
+            }
+        }
+    }
     let mut i: usize = 0;
     while i < total && total - i >= 4 {
-        let r = f64_div(img.pixels[i] as f64, 255.0);
-        let g = f64_div(img.pixels[i + 1] as f64, 255.0);
-        let b = f64_div(img.pixels[i + 2] as f64, 255.0);
-        let a = f64_div(img.pixels[i + 3] as f64, 255.0);
-        let (or, og, ob, oa) = apply_color_ops_rgba(r, g, b, a, initial_ch, ops, op_len, color_bands);
-        pixels.push(u8_from_f64_01(or));
-        pixels.push(u8_from_f64_01(og));
-        pixels.push(u8_from_f64_01(ob));
-        pixels.push(u8_from_f64_01(oa));
+        let mut r = img.pixels[i];
+        let mut g = img.pixels[i + 1];
+        let mut b = img.pixels[i + 2];
+        if let Some(c) = color {
+            if op_len > 0 {
+                let (nr, ng, nb, _na) = apply_color_ops_rgba(
+                    f64_div(r as f64, 255.0), f64_div(g as f64, 255.0),
+                    f64_div(b as f64, 255.0), f64_div(img.pixels[i + 3] as f64, 255.0),
+                    c.channel, ops, op_len, color_bands,
+                );
+                r = u8_from_f64_01(nr);
+                g = u8_from_f64_01(ng);
+                b = u8_from_f64_01(nb);
+            } else if c.channel < 4 {
+                let v = img.pixels[i + (c.channel as usize)];
+                r = if c.linear || c.channel == 3 { mask_lut[v as usize] } else { v };
+                g = r;
+                b = r;
+            } else if c.linear {
+                r = LINEAR_TO_SRGB[r as usize];
+                g = LINEAR_TO_SRGB[g as usize];
+                b = LINEAR_TO_SRGB[b as usize];
+            }
+        } else {
+            // An alpha-only map modulates the constant Base Color.
+            r = 255;
+            g = 255;
+            b = 255;
+        }
+        pixels.push(r);
+        pixels.push(g);
+        pixels.push(b);
+        let a = match opacity {
+            Some((src, ch)) if w > 0 => sample_channel_nn(src, (i / 4) % w, (i / 4) / w, w, h, ch),
+            _ => 255,
+        };
+        pixels.push(a);
         i = i.saturating_add(4);
     }
     Some(Texture {
@@ -2921,6 +3158,8 @@ fn finalize_materials(
     while i < descs.len() {
         let d = descs[i];
         let mut mat = default_material();
+        // Cycles shades both sides, including the synthetic slot zero.
+        mat.double_sided = true;
         mat.base_color_factor = d.base_color_factor;
         mat.metallic_factor = d.metallic_factor;
         mat.roughness_factor = d.roughness_factor;
@@ -2929,28 +3168,42 @@ fn finalize_materials(
         mat.alpha_mode = d.alpha_mode;
         mat.alpha_cutoff = d.alpha_cutoff;
 
+        // Preserve the cached raw texture for the common shared RGBA case.
+        // Otherwise repack locally so other slots using this image are unaffected.
+        let opacity = match d.alpha_bind {
+            Some(ab) if ab.img_id < decoded.len() && ab.channel < 4 => {
+                match decoded[ab.img_id] {
+                    Some(ref im) => Some((im, ab.channel)),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let mut baked_bc: Option<Texture> = None;
         if let Some(b) = d.base_color_bind {
-            let mut baked_bc: Option<Texture> = None;
-            let mut tried_bake = false;
-            if d.base_color_op_len > 0 && b.img_id < decoded.len() {
+            let shared_alpha = match d.alpha_bind {
+                Some(ab) => ab.img_id == b.img_id && ab.channel == 3,
+                None => false,
+            };
+            let replace_alpha = d.alpha_mode != AlphaMode::Opaque && !shared_alpha;
+            if (d.base_color_op_len > 0 || b.linear || b.channel < 4 || replace_alpha)
+                && b.img_id < decoded.len()
+            {
                 if let Some(ref im) = decoded[b.img_id] {
-                    tried_bake = true;
-                    baked_bc = bake_color_ops_texture(
-                        im,
-                        b.channel,
-                        &d.base_color_ops,
-                        d.base_color_op_len,
-                        color_bands,
+                    baked_bc = bake_color_texture(
+                        im, Some(b), opacity, &d.base_color_ops, d.base_color_op_len, color_bands,
                     );
                 }
             }
-            if let Some(bt) = baked_bc {
-                let tid = textures.len();
-                textures.push(bt);
-                mat.base_color_tex = Some(tid);
-            } else if !tried_bake {
-                mat.base_color_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
-            }
+        } else if let Some((im, ch)) = opacity {
+            baked_bc = bake_color_texture(im, None, Some((im, ch)), &d.base_color_ops, 0, color_bands);
+        }
+        if let Some(bt) = baked_bc {
+            let tid = textures.len();
+            textures.push(bt);
+            mat.base_color_tex = Some(tid);
+        } else if let Some(b) = d.base_color_bind {
+            mat.base_color_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
         }
         if let Some(b) = d.normal_bind {
             let rg_packed = match d.roughness_bind {
@@ -2974,7 +3227,27 @@ fn finalize_materials(
             }
         }
         if let Some(b) = d.emissive_bind {
-            mat.emissive_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+            let same_color = match d.base_color_bind {
+                Some(bc) => bc.img_id == b.img_id && bc.channel == b.channel
+                    && bc.mask_fac == b.mask_fac && d.base_color_op_len == 0,
+                None => false,
+            };
+            if same_color {
+                mat.emissive_tex = mat.base_color_tex;
+            } else {
+                if (b.linear || b.channel < 4) && b.img_id < decoded.len() {
+                    if let Some(ref im) = decoded[b.img_id] {
+                        if let Some(tex) = bake_color_texture(im, Some(b), None, &d.base_color_ops, 0, color_bands) {
+                            let tid = textures.len();
+                            textures.push(tex);
+                            mat.emissive_tex = Some(tid);
+                        }
+                    }
+                }
+                if mat.emissive_tex.is_none() {
+                    mat.emissive_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+                }
+            }
         }
 
         // Handle Metallic / Roughness / Occlusion (direct glTF ORM reuse or channel repack).
@@ -2984,7 +3257,7 @@ fn finalize_materials(
             (None, Some(mb)) => mb.channel == 2 || mb.channel == 4,
             (None, None) => false,
         };
-        if can_direct_mr {
+        if can_direct_mr && d.roughness_op.is_none() {
             let mr_id = match d.roughness_bind {
                 Some(rb) => rb.img_id,
                 None => match d.metallic_bind {
@@ -2998,7 +3271,7 @@ fn finalize_materials(
                     mat.occlusion_tex = mat.metallic_roughness_tex;
                 } else if ab.channel == 0 || ab.channel == 4 {
                     mat.occlusion_tex = ensure_raw_texture(ab.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
-                } else if let Some(pt) = pack_orm_texture(decoded, Some(ab), None, None) {
+                } else if let Some(pt) = pack_orm_texture(decoded, Some(ab), None, None, None) {
                     let tid = textures.len();
                     textures.push(pt);
                     mat.occlusion_tex = Some(tid);
@@ -3007,7 +3280,9 @@ fn finalize_materials(
                 }
             }
         } else if d.roughness_bind.is_some() || d.metallic_bind.is_some() {
-            if let Some(pt) = pack_orm_texture(decoded, d.occlusion_bind, d.roughness_bind, d.metallic_bind) {
+            if let Some(pt) = pack_orm_texture(
+                decoded, d.occlusion_bind, d.roughness_bind, d.metallic_bind, d.roughness_op,
+            ) {
                 let tid = textures.len();
                 textures.push(pt);
                 mat.metallic_roughness_tex = Some(tid);
@@ -3030,7 +3305,7 @@ fn finalize_materials(
         } else if let Some(ab) = d.occlusion_bind {
             if ab.channel == 0 || ab.channel == 4 {
                 mat.occlusion_tex = ensure_raw_texture(ab.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
-            } else if let Some(pt) = pack_orm_texture(decoded, Some(ab), None, None) {
+            } else if let Some(pt) = pack_orm_texture(decoded, Some(ab), None, None, None) {
                 let tid = textures.len();
                 textures.push(pt);
                 mat.occlusion_tex = Some(tid);

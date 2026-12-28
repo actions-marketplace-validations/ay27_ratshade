@@ -599,6 +599,8 @@ fn blend_classic_raw_gzip_and_zstd_roundtrip() {
         let m = if k == 0 { &m_raw } else if k == 1 { &m_gz } else { &m_zst };
         assert_mesh_invariants(m);
         assert!(m.positions.len() == 3 && m.triangles.len() == 1);
+        assert!(m.triangles[0].material_id == 0 && !m.materials.is_empty());
+        assert!(m.materials[0].double_sided);
         assert!(approx_eq(m.positions[0].x, 2.0, 1.0e-5));
         assert!(approx_eq(m.positions[0].y, 3.0, 1.0e-5));
         assert!(approx_eq(m.positions[0].z, 4.0, 1.0e-5));
@@ -1103,10 +1105,48 @@ fn build_shader_node_blend(op_kind: u8) -> Vec<u8> {
 }
 
 fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
+    build_material_blend(op_kind, pack_img, 0, 1.0, 0)
+}
+
+// A single RGBA pixel (128, 32, 0, 64) with distinct data and opacity.
+const PNG_1X1_QUARTER: [u8; 70] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00,
+    0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+    0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41,
+    0x54, 0x78, 0x9c, 0x63, 0x68, 0x50, 0x60, 0x70, 0x00, 0x00,
+    0x02, 0xa5, 0x00, 0xe1, 0x2c, 0xb5, 0x2e, 0x3b, 0x00, 0x00,
+    0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+fn push_test_socket(out: &mut Vec<u8>, ptr: u64, next: u64, name: &[u8], value: u64) {
+    let mut sk = Vec::new();
+    push_u64_le(&mut sk, next);
+    push_fixed_cstr(&mut sk, name, 24);
+    push_fixed_cstr(&mut sk, name, 16);
+    push_u64_le(&mut sk, value);
+    push_bhead(out, *b"DATA", ptr, 9, 1, sk.as_slice());
+}
+
+fn push_test_link(out: &mut Vec<u8>, ptr: u64, next: u64, from_node: u64, to_node: u64, src: u64, dst: u64) {
+    let mut lk = Vec::new();
+    push_u64_le(&mut lk, next);
+    push_u64_le(&mut lk, from_node);
+    push_u64_le(&mut lk, to_node);
+    push_u64_le(&mut lk, src);
+    push_u64_le(&mut lk, dst);
+    push_i32_le(&mut lk, 0);
+    push_bhead(out, *b"DATA", ptr, 8, 1, lk.as_slice());
+}
+
+// alpha_src: 0 = constant, 1 = base image, 2 = separate image.
+fn build_material_blend(op_kind: u8, pack_img: bool, method: u8, alpha: f32, alpha_src: u8) -> Vec<u8> {
     // op_kind: 0 = Mapping(scale 2,3) + HueSat(sat=0, val=0.5),
     //          1 = BrightContrast(bright=0.2, contrast=0.0),
-    //          2 = ValToRGB(ColorBand blue->red)
-    let names3: [&[u8]; 50] = [
+    //          2 = ValToRGB(ColorBand blue->red), 3 = texture * tint,
+    //          4 = tint * data mask, 5 = linear RGB, 6 = alpha only,
+    //          7 = roughness Power, 8 = roughness Map Range
+    let names3: [&[u8]; 55] = [
         b"type", b"restrictflag", b"*data", b"obmat[4][4]",
         b"totvert", b"totpoly", b"totloop", b"totcol", b"*mat", b"*poly_offset_indices", b"vdata", b"pdata", b"ldata",
         b"name[16]", b"*layers", b"totlayer",
@@ -1114,24 +1154,25 @@ fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
         b"nodes", b"links",
         b"*next", b"idname[32]", b"*id", b"*storage", b"inputs",
         b"*fromnode", b"*tonode", b"*fromsock", b"*tosock", b"flag",
-        b"identifier[16]", b"*default_value", b"value",
+        b"identifier[24]", b"*default_value", b"value",
         b"*packedfile", b"size",
         b"loc[3]", b"rot[3]", b"size[3]", b"tot", b"pos",
-        b"co[3]", b"v", b"uv[2]", b"first", b"last", b"data[32]",
+        b"co[3]", b"v", b"uv[2]", b"*first", b"*last", b"data[32]",
+        b"blend_method", b"alpha_threshold", b"custom1", b"colorspace_settings[16]", b"interpolation_type",
     ];
-    let types: [&[u8]; 24] = [
+    let types: [&[u8]; 25] = [
         b"char", b"short", b"int", b"float", b"void", b"ListBase",
         b"CustomDataLayer", b"CustomData", b"Object", b"Mesh", b"Material",
         b"bNodeTree", b"bNode", b"bNodeLink", b"bNodeSocket", b"bNodeSocketValueFloat",
         b"Image", b"PackedFile", b"TexMapping", b"CBData", b"ColorBand",
-        b"MVert", b"MLoop", b"MLoopUV",
+        b"MVert", b"MLoop", b"MLoopUV", b"NodeMapRange",
     ];
-    let tlens: [u16; 24] = [
+    let tlens: [u16; 25] = [
         1, 2, 4, 4, 0, 16,
-        28, 12, 78, 68, 25,
-        32, 72, 44, 48, 4,
-        8, 12, 40, 20, 642,
-        12, 4, 8,
+        28, 12, 78, 68, 30,
+        32, 74, 44, 56, 4,
+        24, 12, 40, 20, 642,
+        12, 4, 8, 1,
     ];
     let mut dna3: Vec<u8> = Vec::new();
     dna3.extend_from_slice(b"SDNA");
@@ -1145,19 +1186,19 @@ fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
     }
     align4_vec(&mut dna3);
     dna3.extend_from_slice(b"STRC");
-    push_i32_le(&mut dna3, 19);
+    push_i32_le(&mut dna3, 20);
     push_dna_struct(&mut dna3, 5, &[(4, 47), (4, 48)]);
     push_dna_struct(&mut dna3, 6, &[(2, 0), (0, 13), (4, 2)]);
     push_dna_struct(&mut dna3, 7, &[(4, 14), (2, 15)]);
     push_dna_struct(&mut dna3, 8, &[(1, 0), (2, 1), (4, 2), (3, 3)]);
     push_dna_struct(&mut dna3, 9, &[(2, 4), (2, 5), (2, 6), (2, 7), (4, 8), (4, 9), (7, 10), (7, 11), (7, 12)]);
-    push_dna_struct(&mut dna3, 10, &[(3, 16), (3, 17), (3, 18), (3, 19), (0, 20), (4, 21)]);
+    push_dna_struct(&mut dna3, 10, &[(3, 16), (3, 17), (3, 18), (3, 19), (0, 20), (4, 21), (0, 50), (3, 51)]);
     push_dna_struct(&mut dna3, 11, &[(5, 22), (5, 23)]);
-    push_dna_struct(&mut dna3, 12, &[(4, 24), (0, 25), (4, 26), (4, 27), (5, 28)]);
+    push_dna_struct(&mut dna3, 12, &[(4, 24), (0, 25), (4, 26), (4, 27), (5, 28), (1, 52)]);
     push_dna_struct(&mut dna3, 13, &[(4, 24), (4, 29), (4, 30), (4, 31), (4, 32), (2, 33)]);
     push_dna_struct(&mut dna3, 14, &[(4, 24), (0, 34), (0, 13), (4, 35)]);
     push_dna_struct(&mut dna3, 15, &[(3, 36)]);
-    push_dna_struct(&mut dna3, 16, &[(4, 37)]);
+    push_dna_struct(&mut dna3, 16, &[(4, 37), (0, 53)]);
     push_dna_struct(&mut dna3, 17, &[(2, 38), (4, 2)]);
     push_dna_struct(&mut dna3, 18, &[(3, 39), (3, 40), (3, 41), (2, 0)]);
     push_dna_struct(&mut dna3, 19, &[(3, 16), (3, 17), (3, 18), (3, 19), (3, 43)]);
@@ -1165,6 +1206,7 @@ fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
     push_dna_struct(&mut dna3, 21, &[(3, 44)]);
     push_dna_struct(&mut dna3, 22, &[(2, 45)]);
     push_dna_struct(&mut dna3, 23, &[(3, 46)]);
+    push_dna_struct(&mut dna3, 24, &[(0, 54)]);
 
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(b"BLENDER-v306");
@@ -1212,12 +1254,16 @@ fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
     push_f32_le(&mut ma, 0.8); push_f32_le(&mut ma, 0.8); push_f32_le(&mut ma, 0.8); push_f32_le(&mut ma, 1.0);
     ma.push(1); // use_nodes
     push_u64_le(&mut ma, 0x301);
+    ma.push(method);
+    push_f32_le(&mut ma, 0.333);
     push_bhead(&mut out, *b"MA\0\0", 0x300, 5, 1, ma.as_slice());
 
-    // bNodeTree (0x301): nodes head 0x310 (BSDF), links head 0x350
+    // bNodeTree (0x301): nodes head 0x310 (BSDF)
     let mut nt = Vec::new();
-    push_u64_le(&mut nt, 0x310); push_u64_le(&mut nt, 0x313);
-    push_u64_le(&mut nt, 0x350); push_u64_le(&mut nt, 0x352);
+    let mix = op_kind == 3 || op_kind == 4;
+    push_u64_le(&mut nt, 0x310); push_u64_le(&mut nt, if alpha_src == 2 { 0x314 } else { 0x313 });
+    push_u64_le(&mut nt, if op_kind == 6 { 0x354 } else { 0x350 });
+    push_u64_le(&mut nt, if alpha_src != 0 { 0x354 } else if mix { 0x353 } else { 0x352 });
     push_bhead(&mut out, *b"DATA", 0x301, 6, 1, nt.as_slice());
 
     // Node 0x310: Principled BSDF -> next 0x311
@@ -1225,7 +1271,16 @@ fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
     push_u64_le(&mut n_bsdf, 0x311);
     push_fixed_cstr(&mut n_bsdf, b"ShaderNodeBsdfPrincipled", 32);
     push_u64_le(&mut n_bsdf, 0); push_u64_le(&mut n_bsdf, 0);
-    push_u64_le(&mut n_bsdf, 0); push_u64_le(&mut n_bsdf, 0);
+    push_u64_le(&mut n_bsdf, 0x364); push_u64_le(&mut n_bsdf, 0x365);
+    push_u16_le(&mut n_bsdf, 0);
+    push_test_socket(&mut out, 0x364, 0x365, b"Alpha", 0x370);
+    push_test_socket(&mut out, 0x365, 0, b"Emission Strength", 0x371);
+    let mut av = Vec::new();
+    push_f32_le(&mut av, alpha);
+    push_bhead(&mut out, *b"DATA", 0x370, 10, 1, av.as_slice());
+    let mut ev = Vec::new();
+    push_f32_le(&mut ev, if method == 3 { 0.0 } else { 0.6 });
+    push_bhead(&mut out, *b"DATA", 0x371, 10, 1, ev.as_slice());
     push_bhead(&mut out, *b"DATA", 0x310, 7, 1, n_bsdf.as_slice());
 
     // Node 0x311: op node -> next 0x312 (TexImage)
@@ -1233,6 +1288,12 @@ fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
         b"ShaderNodeHueSaturation"
     } else if op_kind == 1 {
         b"ShaderNodeBrightContrast"
+    } else if op_kind == 7 {
+        b"ShaderNodeMath"
+    } else if op_kind == 8 {
+        b"ShaderNodeMapRange"
+    } else if mix {
+        b"ShaderNodeMixRGB"
     } else {
         b"ShaderNodeValToRGB"
     };
@@ -1240,8 +1301,9 @@ fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
     push_u64_le(&mut n_op, 0x312);
     push_fixed_cstr(&mut n_op, op_idname, 32);
     push_u64_le(&mut n_op, 0);
-    push_u64_le(&mut n_op, if op_kind == 2 { 0x340 } else { 0 }); // storage (ColorBand)
-    push_u64_le(&mut n_op, if op_kind < 2 { 0x330 } else { 0 }); push_u64_le(&mut n_op, 0);
+    push_u64_le(&mut n_op, if op_kind == 2 { 0x340 } else if op_kind == 8 { 0x342 } else { 0 }); // storage (ColorBand)
+    push_u64_le(&mut n_op, if op_kind < 2 || mix || op_kind >= 7 { 0x330 } else { 0 }); push_u64_le(&mut n_op, 0);
+    push_u16_le(&mut n_op, if mix { 2 } else if op_kind == 7 { 10 } else { 0 });
     push_bhead(&mut out, *b"DATA", 0x311, 7, 1, n_op.as_slice());
 
     // Node 0x312: ShaderNodeTexImage -> next 0x313 (Mapping)
@@ -1251,35 +1313,67 @@ fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
     push_u64_le(&mut n_tex, 0x400); // IM
     push_u64_le(&mut n_tex, 0);
     push_u64_le(&mut n_tex, 0); push_u64_le(&mut n_tex, 0);
+    push_u16_le(&mut n_tex, 0);
     push_bhead(&mut out, *b"DATA", 0x312, 7, 1, n_tex.as_slice());
 
     // Node 0x313: ShaderNodeMapping -> storage 0x341 (TexMapping)
     let mut n_map = Vec::new();
-    push_u64_le(&mut n_map, 0);
+    push_u64_le(&mut n_map, if alpha_src == 2 { 0x314 } else { 0 });
     push_fixed_cstr(&mut n_map, b"ShaderNodeMapping", 32);
     push_u64_le(&mut n_map, 0);
     push_u64_le(&mut n_map, 0x341);
     push_u64_le(&mut n_map, 0); push_u64_le(&mut n_map, 0);
+    push_u16_le(&mut n_map, 0);
     push_bhead(&mut out, *b"DATA", 0x313, 7, 1, n_map.as_slice());
+    if alpha_src == 2 {
+        let mut extra = Vec::new();
+        push_u64_le(&mut extra, 0);
+        push_fixed_cstr(&mut extra, b"ShaderNodeTexImage", 32);
+        push_u64_le(&mut extra, 0x410);
+        while extra.len() < 74 { extra.push(0); }
+        push_bhead(&mut out, *b"DATA", 0x314, 7, 1, extra.as_slice());
+    }
 
     // Op node float sockets
     if op_kind == 0 {
-        let mut s_sat = Vec::new();
-        push_u64_le(&mut s_sat, 0x331); push_fixed_cstr(&mut s_sat, b"Saturation", 16); push_fixed_cstr(&mut s_sat, b"Saturation", 16); push_u64_le(&mut s_sat, 0x332);
-        push_bhead(&mut out, *b"DATA", 0x330, 9, 1, s_sat.as_slice());
-        let mut s_val = Vec::new();
-        push_u64_le(&mut s_val, 0); push_fixed_cstr(&mut s_val, b"Value", 16); push_fixed_cstr(&mut s_val, b"Value", 16); push_u64_le(&mut s_val, 0x333);
-        push_bhead(&mut out, *b"DATA", 0x331, 9, 1, s_val.as_slice());
+        push_test_socket(&mut out, 0x330, 0x331, b"Saturation", 0x332);
+        push_test_socket(&mut out, 0x331, 0, b"Value", 0x333);
         let mut dv0 = Vec::new(); push_f32_le(&mut dv0, 0.0);
         push_bhead(&mut out, *b"DATA", 0x332, 10, 1, dv0.as_slice());
         let mut dv1 = Vec::new(); push_f32_le(&mut dv1, 0.5);
         push_bhead(&mut out, *b"DATA", 0x333, 10, 1, dv1.as_slice());
     } else if op_kind == 1 {
-        let mut s_br = Vec::new();
-        push_u64_le(&mut s_br, 0); push_fixed_cstr(&mut s_br, b"Bright", 16); push_fixed_cstr(&mut s_br, b"Bright", 16); push_u64_le(&mut s_br, 0x332);
-        push_bhead(&mut out, *b"DATA", 0x330, 9, 1, s_br.as_slice());
+        push_test_socket(&mut out, 0x330, 0, b"Bright", 0x332);
         let mut dv0 = Vec::new(); push_f32_le(&mut dv0, 0.2);
         push_bhead(&mut out, *b"DATA", 0x332, 10, 1, dv0.as_slice());
+    } else if mix {
+        let constant: &[u8] = if op_kind == 3 { b"Color2" } else { b"Color1" };
+        push_test_socket(&mut out, 0x330, 0x331, constant, 0x332);
+        push_test_socket(&mut out, 0x331, 0, b"Fac", 0x333);
+        let mut tint = Vec::new();
+        push_f32_le(&mut tint, 0.1); push_f32_le(&mut tint, 0.8);
+        push_f32_le(&mut tint, 0.2); push_f32_le(&mut tint, 1.0);
+        push_bhead(&mut out, *b"DATA", 0x332, 10, 4, tint.as_slice());
+        let mut fac = Vec::new();
+        push_f32_le(&mut fac, if op_kind == 3 { 1.0 } else { 0.5 });
+        push_bhead(&mut out, *b"DATA", 0x333, 10, 1, fac.as_slice());
+    } else if op_kind == 7 {
+        push_test_socket(&mut out, 0x330, 0, b"Value_001", 0x332);
+        let mut exponent = Vec::new();
+        push_f32_le(&mut exponent, 0.5);
+        push_bhead(&mut out, *b"DATA", 0x332, 10, 1, exponent.as_slice());
+    } else if op_kind == 8 {
+        push_bhead(&mut out, *b"DATA", 0x342, 19, 1, &[0_u8]);
+        push_test_socket(&mut out, 0x330, 0x331, b"From Min", 0x334);
+        push_test_socket(&mut out, 0x331, 0x332, b"From Max", 0x335);
+        push_test_socket(&mut out, 0x332, 0x333, b"To Min", 0x336);
+        push_test_socket(&mut out, 0x333, 0, b"To Max", 0x335);
+        let mut zero = Vec::new(); push_f32_le(&mut zero, 0.0);
+        let mut one = Vec::new(); push_f32_le(&mut one, 1.0);
+        let mut low = Vec::new(); push_f32_le(&mut low, 0.4);
+        push_bhead(&mut out, *b"DATA", 0x334, 10, 1, zero.as_slice());
+        push_bhead(&mut out, *b"DATA", 0x335, 10, 1, one.as_slice());
+        push_bhead(&mut out, *b"DATA", 0x336, 10, 1, low.as_slice());
     }
 
     // ColorBand (0x340): tot=2, stop0=(0.0 -> blue), stop1=(1.0 -> red)
@@ -1301,27 +1395,47 @@ fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
     push_bhead(&mut out, *b"DATA", 0x341, 13, 1, tm.as_slice());
 
     // Link sockets
-    let mut sk_bc = Vec::new(); push_u64_le(&mut sk_bc, 0); push_fixed_cstr(&mut sk_bc, b"Base Color", 16); push_fixed_cstr(&mut sk_bc, b"Base Color", 16); push_u64_le(&mut sk_bc, 0);
-    push_bhead(&mut out, *b"DATA", 0x360, 9, 1, sk_bc.as_slice());
-    let op_in_sock: &[u8] = if op_kind == 2 { b"Fac" } else { b"Color" };
-    let mut sk_opin = Vec::new(); push_u64_le(&mut sk_opin, 0); push_fixed_cstr(&mut sk_opin, op_in_sock, 16); push_fixed_cstr(&mut sk_opin, op_in_sock, 16); push_u64_le(&mut sk_opin, 0);
-    push_bhead(&mut out, *b"DATA", 0x361, 9, 1, sk_opin.as_slice());
-    let mut sk_vec = Vec::new(); push_u64_le(&mut sk_vec, 0); push_fixed_cstr(&mut sk_vec, b"Vector", 16); push_fixed_cstr(&mut sk_vec, b"Vector", 16); push_u64_le(&mut sk_vec, 0);
-    push_bhead(&mut out, *b"DATA", 0x362, 9, 1, sk_vec.as_slice());
-    let mut sk_col = Vec::new(); push_u64_le(&mut sk_col, 0); push_fixed_cstr(&mut sk_col, b"Color", 16); push_fixed_cstr(&mut sk_col, b"Color", 16); push_u64_le(&mut sk_col, 0);
-    push_bhead(&mut out, *b"DATA", 0x363, 9, 1, sk_col.as_slice());
-
-    // Links: op -> BSDF.Base Color, TexImage -> op.(Color|Fac), Mapping -> TexImage.Vector
-    let mut lk0 = Vec::new(); push_u64_le(&mut lk0, 0x351); push_u64_le(&mut lk0, 0x311); push_u64_le(&mut lk0, 0x310); push_u64_le(&mut lk0, 0x363); push_u64_le(&mut lk0, 0x360); push_i32_le(&mut lk0, 0);
-    push_bhead(&mut out, *b"DATA", 0x350, 8, 1, lk0.as_slice());
-    let mut lk1 = Vec::new(); push_u64_le(&mut lk1, 0x352); push_u64_le(&mut lk1, 0x312); push_u64_le(&mut lk1, 0x311); push_u64_le(&mut lk1, 0x363); push_u64_le(&mut lk1, 0x361); push_i32_le(&mut lk1, 0);
-    push_bhead(&mut out, *b"DATA", 0x351, 8, 1, lk1.as_slice());
-    let mut lk2 = Vec::new(); push_u64_le(&mut lk2, 0); push_u64_le(&mut lk2, 0x313); push_u64_le(&mut lk2, 0x312); push_u64_le(&mut lk2, 0x362); push_u64_le(&mut lk2, 0x362); push_i32_le(&mut lk2, 0);
-    push_bhead(&mut out, *b"DATA", 0x352, 8, 1, lk2.as_slice());
+    let op_in_sock: &[u8] = if op_kind >= 7 {
+        b"Value"
+    } else if op_kind == 2 {
+        b"Fac"
+    } else if op_kind == 3 {
+        b"Color1"
+    } else if op_kind == 4 {
+        b"Color2"
+    } else {
+        b"Color"
+    };
+    let target: &[u8] = if op_kind >= 7 { b"Roughness" } else { b"Base Color" };
+    push_test_socket(&mut out, 0x360, 0, target, 0);
+    push_test_socket(&mut out, 0x361, 0, op_in_sock, 0);
+    push_test_socket(&mut out, 0x362, 0, b"Vector", 0);
+    push_test_socket(&mut out, 0x363, 0, b"Color", 0);
+    push_test_socket(&mut out, 0x366, 0, b"Emission", 0);
+    let after_color: u64 = if alpha_src != 0 { 0x354 } else { 0 };
+    if op_kind == 5 {
+        push_test_link(&mut out, 0x350, 0x352, 0x312, 0x310, 0x363, 0x360);
+    } else if op_kind != 6 {
+        push_test_link(&mut out, 0x350, 0x351, 0x311, 0x310, 0x363, 0x360);
+        let src: u64 = if op_kind == 4 || op_kind >= 7 { 0x364 } else { 0x363 };
+        push_test_link(&mut out, 0x351, 0x352, 0x312, 0x311, src, 0x361);
+    }
+    if op_kind != 6 {
+        push_test_link(&mut out, 0x352, if mix { 0x353 } else { after_color }, 0x313, 0x312, 0x362, 0x362);
+    }
+    if mix {
+        push_test_link(&mut out, 0x353, after_color, 0x311, 0x310, 0x363, 0x366);
+    }
+    if alpha_src != 0 {
+        let tex: u64 = if alpha_src == 2 { 0x314 } else { 0x312 };
+        push_test_link(&mut out, 0x354, 0, tex, 0x310, 0x364, 0x364);
+    }
 
     // IM (0x400) -> PackedFile (0x401) -> PNG bytes
     let img_bytes: &[u8] = if op_kind == 0 {
         &PNG_1X1_RED
+    } else if op_kind >= 3 && alpha_src != 2 {
+        &PNG_1X1_QUARTER
     } else {
         // 1x1 mid-gray (128,128,128) PNG (verified zlib + CRC32).
         &[
@@ -1339,6 +1453,8 @@ fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
     let mut im = Vec::new();
     if pack_img {
         push_u64_le(&mut im, 0x401);
+        let space: &[u8] = if op_kind == 5 { b"Non-Color" } else { b"sRGB" };
+        push_fixed_cstr(&mut im, space, 16);
         push_bhead(&mut out, *b"IM\0\0", 0x400, 11, 1, im.as_slice());
         let mut pf = Vec::new();
         push_i32_le(&mut pf, (img_bytes.len() as u32).cast_signed());
@@ -1347,12 +1463,117 @@ fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
         push_bhead(&mut out, *b"DATA", 0x402, 0, 1, img_bytes);
     } else {
         push_u64_le(&mut im, 0);
+        push_fixed_cstr(&mut im, b"sRGB", 16);
         push_bhead(&mut out, *b"IM\0\0", 0x400, 11, 1, im.as_slice());
     }
 
+    if alpha_src == 2 {
+        let mut opacity = Vec::new();
+        push_u64_le(&mut opacity, 0x411);
+        push_fixed_cstr(&mut opacity, b"Non-Color", 16);
+        push_bhead(&mut out, *b"IM\0\0", 0x410, 11, 1, opacity.as_slice());
+        let mut pf = Vec::new();
+        push_i32_le(&mut pf, 70);
+        push_u64_le(&mut pf, 0x412);
+        push_bhead(&mut out, *b"DATA", 0x411, 12, 1, pf.as_slice());
+        push_bhead(&mut out, *b"DATA", 0x412, 0, 1, &PNG_1X1_QUARTER);
+    }
     push_bhead(&mut out, *b"DNA1", 0, 0, 1, dna3.as_slice());
     push_bhead(&mut out, *b"ENDB", 0, 0, 1, &[]);
     out
+}
+
+fn parse_material_case(op: u8, method: u8, alpha: f32, alpha_src: u8) -> Mesh {
+    let bytes = build_material_blend(op, true, method, alpha, alpha_src);
+    let mesh = match parse_blend(bytes.as_slice()) {
+        Ok(m) => m,
+        Err(_) => panic!("material fixture parse failed"),
+    };
+    assert_mesh_invariants(&mesh);
+    assert!(mesh.triangles.len() == 1 && mesh.triangles[0].material_id == 1);
+    assert!(mesh.materials.len() == 2 && mesh.materials[1].double_sided);
+    assert!(mesh.textures.len() == 1 && mesh.textures[0].pixels.len() == 4);
+    if op >= 7 {
+        assert!(mesh.materials[1].metallic_roughness_tex == Some(0));
+    } else {
+        assert!(mesh.materials[1].base_color_tex == Some(0));
+    }
+    mesh
+}
+
+#[test]
+fn blend_roughness_transforms_repack_the_selected_channel() {
+    let power = parse_material_case(7, 0, 1.0, 0);
+    assert!(power.textures.len() >= 1 && power.textures[0].pixels.len() >= 4);
+    assert!(power.textures[0].pixels[1] == 128);
+    let range = parse_material_case(8, 0, 1.0, 0);
+    assert!(range.materials.len() >= 2 && range.textures.len() >= 1 && range.textures[0].pixels.len() >= 4);
+    assert!(range.textures[0].pixels[1] == 140);
+    assert!(approx_eq(range.materials[1].roughness_factor, 1.0, 1.0e-5));
+}
+
+#[test]
+fn blend_principled_alpha_separate_image_and_constant_color() {
+    let separate = parse_material_case(3, 5, 0.0, 2);
+    assert!(separate.materials.len() >= 2 && separate.textures.len() >= 1);
+    let mat = separate.materials[1];
+    assert!(mat.alpha_mode == AlphaMode::Blend);
+    assert!(approx_eq(mat.base_color_factor.w, 1.0, 1.0e-5));
+    let px = &separate.textures[0].pixels;
+    assert!(px.len() >= 4 && px[0] == 128 && px[1] == 128 && px[2] == 128 && px[3] == 64);
+
+    let only = parse_material_case(6, 5, 0.0, 1);
+    assert!(only.materials.len() >= 2 && only.textures.len() >= 1);
+    let p = &only.textures[0].pixels;
+    assert!(p.len() >= 4 && p[0] == 255 && p[1] == 255 && p[2] == 255 && p[3] == 64);
+    assert!(approx_eq(only.materials[1].base_color_factor.x, 0.8, 1.0e-5));
+}
+
+#[test]
+fn blend_clip_and_hashed_use_only_principled_opacity() {
+    let clip = parse_material_case(3, 3, 0.0, 1);
+    assert!(clip.materials.len() >= 2 && clip.textures.len() >= 1 && clip.textures[0].pixels.len() >= 4);
+    assert!(clip.materials[1].alpha_mode == AlphaMode::Mask);
+    assert!(approx_eq(clip.materials[1].alpha_cutoff, 0.333, 1.0e-5));
+    assert!(clip.textures[0].pixels[3] == 64);
+    assert!(approx_eq(clip.materials[1].emissive_factor.y, 0.0, 1.0e-5));
+
+    let linked = parse_material_case(3, 4, 0.0, 1);
+    assert!(linked.materials.len() >= 2 && linked.textures.len() >= 1 && linked.textures[0].pixels.len() >= 4);
+    assert!(linked.materials[1].alpha_mode == AlphaMode::Blend);
+    assert!(linked.textures[0].pixels[3] == 64);
+
+    let constant = parse_material_case(5, 4, 0.23, 0);
+    assert!(constant.materials.len() >= 2 && constant.textures.len() >= 1);
+    assert!(constant.materials[1].alpha_mode == AlphaMode::Blend);
+    assert!(approx_eq(constant.materials[1].base_color_factor.w, 0.23, 1.0e-5));
+    let p = &constant.textures[0].pixels;
+    // Non-Color data: linear 128/255 encodes to 188, unlinked image A is ignored.
+    assert!(p.len() >= 4 && p[0] == 188 && p[1] == 99 && p[2] == 0 && p[3] == 255);
+    let opaque = parse_material_case(3, 4, 1.0, 0);
+    assert!(opaque.materials.len() >= 2);
+    assert!(opaque.materials[1].alpha_mode == AlphaMode::Opaque);
+}
+
+#[test]
+fn blend_multiply_tints_base_and_emission_in_both_orders() {
+    let tinted = parse_material_case(3, 0, 1.0, 0);
+    assert!(tinted.materials.len() >= 2);
+    let mat = tinted.materials[1];
+    assert!(approx_eq(mat.base_color_factor.x, 0.1, 1.0e-5));
+    assert!(approx_eq(mat.base_color_factor.y, 0.8, 1.0e-5));
+    assert!(approx_eq(mat.emissive_factor.y, 0.48, 1.0e-5));
+    assert!(mat.emissive_tex == mat.base_color_tex && mat.occlusion_tex.is_none());
+
+    let masked = parse_material_case(4, 0, 1.0, 0);
+    assert!(masked.materials.len() >= 2 && masked.textures.len() >= 1);
+    let m = masked.materials[1];
+    assert!(approx_eq(m.base_color_factor.z, 0.2, 1.0e-5));
+    assert!(approx_eq(m.emissive_factor.z, 0.12, 1.0e-5));
+    assert!(m.occlusion_tex.is_none() && m.emissive_tex == m.base_color_tex);
+    // mix(1, 64/255, 0.5) encoded to sRGB.
+    let px = &masked.textures[0].pixels;
+    assert!(px.len() >= 4 && px[0] == 208 && px[1] == 208 && px[2] == 208);
 }
 
 #[test]

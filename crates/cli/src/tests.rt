@@ -15,7 +15,7 @@ use crate::stats_json::{
     json_escape_str,
 };
 use crate::{
-    MeshFormat, apply_only_object, compute_object_summaries, detect_format, list_shader_params,
+    MeshFormat, apply_only_object, apply_wireframe_override, compute_object_summaries, detect_format, list_shader_params,
     resolve_param_bindings, ty_name,
 };
 use mesh_io::{MeshDiagnostics, MeshStats, Vec2, Vec3};
@@ -1411,6 +1411,39 @@ fn parse_v11_flags_camera_ortho_views_objects_jobs_serve() {
         assert!(parse_args(a.as_slice()).is_err());
         i += 1;
     }
+}
+
+#[test]
+fn wireframe_override_is_specific_to_blend_and_builtin_preset() {
+    let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    let mut mesh = match mesh_io::parse_obj(obj) {
+        Ok(m) => m,
+        Err(_) => panic!("expected triangle"),
+    };
+    mesh.materials.push(mesh_io::Material {
+        base_color_factor: mesh_io::Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 0.2 },
+        base_color_tex: None,
+        metallic_factor: 0.0,
+        roughness_factor: 1.0,
+        metallic_roughness_tex: None,
+        normal_tex: None,
+        normal_scale: 1.0,
+        occlusion_tex: None,
+        occlusion_strength: 1.0,
+        emissive_factor: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        emissive_tex: None,
+        alpha_mode: mesh_io::AlphaMode::Mask,
+        alpha_cutoff: 0.5,
+        double_sided: true,
+    });
+    apply_wireframe_override(&mut mesh, MeshFormat::Glb, "wireframe");
+    apply_wireframe_override(&mut mesh, MeshFormat::Blend, "pbr");
+    assert!(mesh.materials[0].alpha_mode == mesh_io::AlphaMode::Mask);
+    apply_wireframe_override(&mut mesh, MeshFormat::Blend, "wireframe");
+    assert!(mesh.materials[0].alpha_mode == mesh_io::AlphaMode::Opaque);
+    mesh.materials[0].alpha_mode = mesh_io::AlphaMode::Blend;
+    apply_wireframe_override(&mut mesh, MeshFormat::Blend, "wireframe");
+    assert!(mesh.materials[0].alpha_mode == mesh_io::AlphaMode::Opaque);
 }
 
 #[test]
