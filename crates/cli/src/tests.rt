@@ -1426,7 +1426,7 @@ fn wireframe_override_is_specific_to_blend_and_builtin_preset() {
         metallic_factor: 0.0,
         roughness_factor: 1.0,
         metallic_roughness_tex: None,
-        normal_tex: None,
+        normal_tex: Some(0),
         normal_scale: 1.0,
         occlusion_tex: None,
         occlusion_strength: 1.0,
@@ -1439,8 +1439,10 @@ fn wireframe_override_is_specific_to_blend_and_builtin_preset() {
     apply_wireframe_override(&mut mesh, MeshFormat::Glb, "wireframe");
     apply_wireframe_override(&mut mesh, MeshFormat::Blend, "pbr");
     assert!(mesh.materials[0].alpha_mode == mesh_io::AlphaMode::Mask);
+    assert!(mesh.materials[0].normal_tex == Some(0));
     apply_wireframe_override(&mut mesh, MeshFormat::Blend, "wireframe");
     assert!(mesh.materials[0].alpha_mode == mesh_io::AlphaMode::Opaque);
+    assert!(mesh.materials[0].normal_tex.is_none());
     mesh.materials[0].alpha_mode = mesh_io::AlphaMode::Blend;
     apply_wireframe_override(&mut mesh, MeshFormat::Blend, "wireframe");
     assert!(mesh.materials[0].alpha_mode == mesh_io::AlphaMode::Opaque);

@@ -2285,6 +2285,9 @@ fn roughness_op(bf: &BlendFile<'_>, links: &[BLinkInfo<'_>], node: BNodeInfo<'_>
         }
         let low = read_socket_float(bf, node.blk_idx, node, b"To Min")?;
         let high = read_socket_float(bf, node.blk_idx, node, b"To Max")?;
+        if !low.is_finite() || !high.is_finite() {
+            return None;
+        }
         return Some(RoughnessOp::Linear { low, high });
     }
     None
@@ -2295,7 +2298,7 @@ fn roughness_op(bf: &BlendFile<'_>, links: &[BLinkInfo<'_>], node: BNodeInfo<'_>
 fn blend_alpha_mode(method: u8, alpha: f32, linked: bool) -> AlphaMode {
     if method == MA_BM_CLIP {
         AlphaMode::Mask
-    } else if method == MA_BM_BLEND || (method == MA_BM_HASHED && (linked || alpha < 1.0)) {
+    } else if method == MA_BM_BLEND || (method == MA_BM_HASHED && (linked || (alpha.is_finite() && alpha < 1.0))) {
         AlphaMode::Blend
     } else {
         AlphaMode::Opaque
@@ -2413,6 +2416,7 @@ fn parse_material_desc<'a>(
         let col = read_socket_rgba(bf, ma_idx, sn, b"Color").unwrap_or(Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 });
         let strength = read_socket_float(bf, ma_idx, sn, b"Strength").unwrap_or(1.0);
         desc.base_color_factor = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+        desc.alpha_mode = AlphaMode::Opaque;
         desc.emissive_factor = Vec3 {
             x: f64_to_finite_f32(f64_mul(FloatCast::cast(col.x), FloatCast::cast(strength))).unwrap_or(0.0),
             y: f64_to_finite_f32(f64_mul(FloatCast::cast(col.y), FloatCast::cast(strength))).unwrap_or(0.0),
@@ -2567,6 +2571,8 @@ fn parse_material_desc<'a>(
             if rb.channel == 4 {
                 desc.roughness_op = None;
             }
+        } else {
+            desc.roughness_op = None;
         }
     }
 
@@ -2652,7 +2658,11 @@ fn parse_material_desc<'a>(
             }
         }
     }
-    desc.alpha_mode = blend_alpha_mode(blend_method, desc.base_color_factor.w, desc.alpha_bind.is_some());
+    let has_alpha_tex = match desc.alpha_bind {
+        Some(ab) => ab.channel < 4,
+        None => false,
+    };
+    desc.alpha_mode = blend_alpha_mode(blend_method, desc.base_color_factor.w, has_alpha_tex);
 
     desc
 }
@@ -3083,7 +3093,7 @@ fn bake_color_texture(
     let mut pixels: Vec<u8> = Vec::with_capacity(total);
     let mut mask_lut = LINEAR_TO_SRGB;
     if let Some(c) = color {
-        if c.channel < 4 && c.mask_fac != 1.0 {
+        if c.channel < 4 && c.mask_fac.is_finite() && c.mask_fac != 1.0 {
             let fac = f64_clamp01(FloatCast::cast(c.mask_fac));
             let mut k: usize = 0;
             while k < 256 {
@@ -3195,8 +3205,10 @@ fn finalize_materials(
                     );
                 }
             }
-        } else if let Some((im, ch)) = opacity {
-            baked_bc = bake_color_texture(im, None, Some((im, ch)), &d.base_color_ops, 0, color_bands);
+        } else if d.alpha_mode != AlphaMode::Opaque {
+            if let Some((im, ch)) = opacity {
+                baked_bc = bake_color_texture(im, None, Some((im, ch)), &d.base_color_ops, 0, color_bands);
+            }
         }
         if let Some(bt) = baked_bc {
             let tid = textures.len();
