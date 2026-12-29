@@ -1,6 +1,6 @@
 # ratshade MCP Server
 
-Zero-dependency stdio JSON-RPC 2.0 [MCP](https://modelcontextprotocol.io/) server (`v1.1.0`) wrapping `ratshade`. Uses Python 3 standard library only.
+Zero-dependency stdio JSON-RPC 2.0 [MCP](https://modelcontextprotocol.io/) server (`v1.1.1`) wrapping `ratshade`. Uses Python 3 standard library only.
 
 ## Requirements
 
@@ -14,7 +14,7 @@ Zero-dependency stdio JSON-RPC 2.0 [MCP](https://modelcontextprotocol.io/) serve
 1. `RATSHADE_BIN` environment variable (must point to an executable file; fails immediately if invalid)
 2. `ratshade` on `PATH`
 3. `<repo_root>/bazel-bin/crates/cli/ratshade_o3`
-4. Cached / auto-downloaded release binary under `${XDG_CACHE_HOME:-~/.cache}/ratshade/v1.1.0/ratshade` (on `x86_64` Linux only, SHA-256 verified against `SHA256SUMS.txt`)
+4. Cached / auto-downloaded release binary under `${XDG_CACHE_HOME:-~/.cache}/ratshade/v1.1.1/ratshade` (on `x86_64` Linux only, SHA-256 verified against `SHA256SUMS.txt`)
 
 Optional environment variables:
 
@@ -32,7 +32,7 @@ For `ratshade_render`, `ratshade_inspect`, `ratshade_list_objects`, `ratshade_di
 
 `ratshade_batch` runs `ratshade --batch <manifest.json> [--threads N] [--jobs M]` via subprocess.
 
-## Supported Formats & Shaders (v1.1.0)
+## Supported Formats & Shaders (v1.1.1)
 
 - **Meshes**: `.obj`, `.ply`, `.stl`, `.glb`, `.gltf`, `.blend`, **Binary FBX 7.1–7.7 (`.fbx`)**
 - **Textures**: PNG, JPEG (`SOF0`/`SOF2`), BMP, TGA, **Radiance `.hdr` (RGBE)**

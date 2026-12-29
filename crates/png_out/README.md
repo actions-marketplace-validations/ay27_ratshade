@@ -25,7 +25,7 @@ Part of [`ratshade`](../../README.md), usable standalone as a Bazel library targ
 
 ## Bazel Usage
 
-Zero external dependencies beyond `@rattle//library/std`. `//crates/png_out:png_out` is exported with `visibility = ["//visibility:public"]` (`module(name = "ratshade", version = "1.1.0")`).
+Zero external dependencies beyond `@rattle//library/std`. `//crates/png_out:png_out` is exported with `visibility = ["//visibility:public"]` (`module(name = "ratshade", version = "1.1.1")`).
 
 In-repo usage:
 
@@ -43,7 +43,7 @@ rattle_binary(
 Standalone external consumption via Bzlmod (`MODULE.bazel`):
 
 ```starlark
-bazel_dep(name = "ratshade", version = "1.1.0")
+bazel_dep(name = "ratshade", version = "1.1.1")
 git_override(
     module_name = "ratshade",
     remote = "https://github.com/ay27/ratshade.git",

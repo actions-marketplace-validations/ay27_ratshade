@@ -23,7 +23,7 @@ use crate::{
 use mesh_io::{JsonDoc, JsonVal, ParseError, parse_json};
 use rasterizer::UpAxis;
 
-const SERVE_VERSION: &str = "1.1.0";
+const SERVE_VERSION: &str = "1.1.1";
 
 fn is_blank_line(line: &[u8]) -> bool {
     let mut i: usize = 0;

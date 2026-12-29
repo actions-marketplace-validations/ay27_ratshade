@@ -4,7 +4,7 @@ use crate::gate::{GateRule, parse_gate_rules};
 use mesh_io::{MeshStats, Vec3};
 use rasterizer::{Camera, UpAxis, ViewLayout};
 
-pub const VERSION_STR: &str = "ratshade 1.1.0";
+pub const VERSION_STR: &str = "ratshade 1.1.1";
 pub const DEFAULT_OUT: &str = "out.png";
 pub const DEFAULT_DIFF_OUT: &str = "diff.png";
 pub const DEFAULT_SHADER: &str = "clay";

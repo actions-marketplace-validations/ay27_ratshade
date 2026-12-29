@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple, Union
 
 SERVER_NAME = "ratshade-mcp"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.1.1"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_TIMEOUT_SEC = 300.0
 SERVE_PROBE_TIMEOUT_SEC = 10.0

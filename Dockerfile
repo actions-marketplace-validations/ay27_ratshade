@@ -1,6 +1,6 @@
 FROM alpine:3.21 AS fetch
 
-ARG VERSION=v1.1.0
+ARG VERSION=v1.1.1
 ARG REPO=ay27/ratshade
 
 RUN apk add --no-cache curl \

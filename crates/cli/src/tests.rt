@@ -736,7 +736,7 @@ fn bg_eq(a: BgSpec, tr: u8, tg: u8, tb: u8, br: u8, bg: u8, bb: u8) -> bool {
 
 #[test]
 fn parse_version_and_list_params_and_help() {
-    assert_eq!(VERSION_STR, "ratshade 1.1.0");
+    assert_eq!(VERSION_STR, "ratshade 1.1.1");
     let v1 = to_args(&["-V"]);
     assert!(match parse_args(v1.as_slice()) {
         Ok(CliAction::Version) => true,
@@ -1560,7 +1560,7 @@ fn serve_jsonl_dispatcher_all_actions_and_recovery() {
     assert!(!q_ping);
     assert!(str_contains(r_ping.as_str(), "\"id\":\"p1\""));
     assert!(str_contains(r_ping.as_str(), "\"ok\":true"));
-    assert!(str_contains(r_ping.as_str(), "\"version\":\"1.1.0\""));
+    assert!(str_contains(r_ping.as_str(), "\"version\":\"1.1.1\""));
 
     // list_params
     let (r_lp, q_lp) = handle_serve_line(b"{\"id\":2,\"action\":\"list_params\",\"shader\":\"uv_layout\"}\n", 1);

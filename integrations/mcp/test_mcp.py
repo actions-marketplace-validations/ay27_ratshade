@@ -526,7 +526,7 @@ def serve_loop():
             sys.stdout.flush()
 
         if action == "ping":
-            reply({{"ok": True, "action": "ping", "version": "1.1.0"}})
+            reply({{"ok": True, "action": "ping", "version": "1.1.1"}})
             continue
         if action == "quit":
             reply({{"ok": True, "action": "quit", "quit": True}})
@@ -965,7 +965,7 @@ class RatshadeMcpTests(unittest.TestCase):
         self.assertEqual(res["protocolVersion"], "2025-03-26")
         self.assertIn("tools", res["capabilities"])
         self.assertEqual(res["serverInfo"]["name"], "ratshade-mcp")
-        self.assertEqual(res["serverInfo"]["version"], "1.1.0")
+        self.assertEqual(res["serverInfo"]["version"], "1.1.1")
 
         # Notification must not emit any stdout response; ping reply must arrive next.
         self.client.notify("notifications/initialized")

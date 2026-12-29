@@ -104,6 +104,19 @@
   - Added reusable composite GitHub Action (`action.yml` + `scripts/action_mesh_check.py`), `docs/SHOWCASE.md`, CI workflow bump to `v7` (Node 24), dynamic preset parity check, and `MODULE.bazel` `1.1.0` with public visibility on `zstd_dec`, `img_dec`, `png_out`, and `shader_dsl`.
 - **Crate Verification**: All 7 crates proved (`zstd_dec` 6, `img_dec` 9, `png_out` 13, `shader_dsl` 10, `mesh_io` 34, `rasterizer` 22, `cli` 19 = **113 unit tests**, 0 axioms, 0 `unproved`). Final `v1.1.0` live MCP, static ELF size, and benchmark numbers tracked by release verification.
 
+### v1.1.1 (`x86_64-linux`) — Blender `.blend` Cycles Parity & Diagnostic Wireframe
+- **Double-sided Blender `.blend` shading (`crates/mesh_io`)**:
+  - Enabled `double_sided = true` for all `.blend` materials (including synthetic slot zero) to match Blender Cycles default two-sided shading without changing glTF, FBX, or OBJ culling behavior.
+- **Principled BSDF opacity parity (`crates/mesh_io`)**:
+  - Mapped `.blend` `blend_method` (`CLIP = 3`, `HASHED = 4`, `BLEND = 5`) accurately, wiring linked Principled `Alpha` images (shared RGBA, separate-image nearest-channel repacking, and alpha-only white RGB maps) and constant socket defaults.
+  - Added finite/NaN guards across `blend_alpha_mode`, `ShaderNodeMapRange`, and linear mask LUTs, skipped alpha-only texture baking on `Opaque` materials, reset `alpha_mode` on `ShaderNodeEmission`, and prevented `HASHED` from routing `channel == 4` or non-finite defaults into the blend pass.
+- **Linear tint, emission & roughness node transforms (`crates/mesh_io`)**:
+  - Supported constant-factor `ShaderNodeMixRGB` `MULTIPLY` tinting and mask modulation for Base Color and Emission (encoding linear color data for sRGB slots), preserving explicit zero emission strength.
+  - Added `ShaderNodeMath(POWER)` and linear `ShaderNodeMapRange` roughness channel repacking (clearing `roughness_op` whenever `roughness_bind` is absent or `channel == 4`).
+- **Diagnostic built-in wireframe override (`crates/cli`)**:
+  - Overrode alpha mode to `Opaque` and cleared `normal_tex` strictly for `.blend` assets rendered with the built-in `wireframe` preset (including `diff`), preserving topology and leaving custom shaders and other formats untouched.
+- **Verification**: All 7 crates proved (`zstd_dec` 6, `img_dec` 9, `png_out` 13, `shader_dsl` 10, `mesh_io` 38, `rasterizer` 22, `cli` 20 = **118 unit tests**, **13/13 live MCP tests**, **308 `#[total]`** functions, 0 axioms, 0 `unproved`, 0 `proved = False`); static PIE `ratshade_o3` = **`1,793,136` B (`1.71 MiB`)**, `0 DT_NEEDED`.
+
 ---
 
 ## Future / Upstream-Tracked

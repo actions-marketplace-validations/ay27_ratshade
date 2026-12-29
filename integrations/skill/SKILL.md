@@ -5,7 +5,7 @@ description: Headless, zero-dependency 3D mesh diagnostic renderer, topology gat
 
 # ratshade Skill
 
-Use `ratshade` (`v1.1.0`) whenever you need fast, deterministic, headless inspection, rendering, quality gating, or comparison of 3D assets without installing Blender, Mesa, or GPU drivers.
+Use `ratshade` (`v1.1.1`) whenever you need fast, deterministic, headless inspection, rendering, quality gating, or comparison of 3D assets without installing Blender, Mesa, or GPU drivers.
 
 Supported input formats: `.obj`, `.ply`, `.stl`, `.glb`, `.gltf`, `.blend` (uncompressed, Gzip, or seekable Zstd), and **Binary FBX 7.1–7.7 (`.fbx`)**. Supported texture formats: PNG, JPEG (`SOF0`/`SOF2`), BMP, TGA, and **Radiance `.hdr` (RGBE)**.
 
@@ -122,4 +122,4 @@ Pass a `.rsl` file path to `--shader` to run a custom Shader DSL v0.2 script. Us
 
 ## MCP Integration
 
-For tool-calling agents, see `integrations/mcp/ratshade_mcp.py` (`v1.1.0`, persistent `--serve-jsonl` daemon with CLI fallback). Exposed tools: `ratshade_render`, `ratshade_inspect`, `ratshade_list_objects`, `ratshade_diff`, `ratshade_batch` (use `parallel_jobs` for `--jobs`), and `ratshade_list_params`. Configure `RATSHADE_BIN` if `ratshade` is not on `PATH` or at `bazel-bin/crates/cli/ratshade_o3`.
+For tool-calling agents, see `integrations/mcp/ratshade_mcp.py` (`v1.1.1`, persistent `--serve-jsonl` daemon with CLI fallback). Exposed tools: `ratshade_render`, `ratshade_inspect`, `ratshade_list_objects`, `ratshade_diff`, `ratshade_batch` (use `parallel_jobs` for `--jobs`), and `ratshade_list_params`. Configure `RATSHADE_BIN` if `ratshade` is not on `PATH` or at `bazel-bin/crates/cli/ratshade_o3`.

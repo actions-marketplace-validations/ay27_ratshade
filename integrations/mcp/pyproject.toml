@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ratshade-mcp"
-version = "1.1.0"
+version = "1.1.1"
 description = "Zero-dependency stdio MCP server for the ratshade headless 3D renderer"
 readme = "README.md"
 license = { text = "MIT" }
